@@ -86,16 +86,11 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
     WMMA_GEMM1_MIN_ROWS = 256
 
     # Group sizes up to this take the small-group prefill alignments and
-    # tiles: BLOCK_SIZE_K is capped at the group size, which starves the
-    # narrow tiles tuned for group size 128.
+    # tiles, whose K tile spans several quantization groups.
     SMALL_GROUP_SIZE_MAX = 64
-    # Padding blocks still run the whole K loop, and a short prefill on a
-    # large-E model touches most experts with a few rows each, so align to 64
-    # until experts average a full 128-row block. Below 64 the M tile cannot
-    # amortize the int4 dequant. On gfx1151 (Qwen3-30B-A3B, group size 32)
-    # 64 was 1.10-1.58x faster than 128 from 6 to 1024 tokens.
-    TRITON_SMALL_GROUP_BLOCK_SIZE_M = 64
-    TRITON_SMALL_GROUP_BLOCK_SIZE_M_LARGE = 128
+    # Alignment for small groups: 32, or 64 once experts average a full block.
+    TRITON_SMALL_GROUP_BLOCK_SIZE_M = 32
+    TRITON_SMALL_GROUP_BLOCK_SIZE_M_LARGE = 64
 
     def __init__(
         self,
@@ -227,7 +222,21 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
         `N` over `M_routed` routed rows, aligned to `block_size_m`. Tuned on
         gfx1151."""
         if self._group_size <= self.SMALL_GROUP_SIZE_MAX:
-            return self._small_group_triton_config(K, block_size_m)
+            # One tile per (GEMM, alignment); BLOCK_SIZE_K spans several groups.
+            gemm2 = K < 1024
+            if block_size_m == self.TRITON_SMALL_GROUP_BLOCK_SIZE_M:
+                tile = (32, 64, 64, 4, 2, 3) if gemm2 else (32, 32, 128, 4, 4, 3)
+            else:
+                tile = (64, 64, 64, 1, 2, 1) if gemm2 else (64, 64, 64, 4, 2, 1)
+            block_m, block_n, block_k, group_m, num_warps, num_stages = tile
+            return {
+                "BLOCK_SIZE_M": block_m,
+                "BLOCK_SIZE_N": block_n,
+                "BLOCK_SIZE_K": block_k,
+                "GROUP_SIZE_M": group_m,
+                "num_warps": num_warps,
+                "num_stages": num_stages,
+            }
         if K < 1024:
             # Short contraction: wide tiles amortize the short K loop.
             return {
@@ -254,27 +263,6 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
             "GROUP_SIZE_M": group_m,
             "num_warps": 2,
             "num_stages": 1,
-        }
-
-    def _small_group_triton_config(self, K: int, block_size_m: int) -> dict:
-        """Tiles for group sizes up to SMALL_GROUP_SIZE_MAX, tuned on gfx1151
-        for Qwen3-30B-A3B (group size 32, E=128, gemm1 K=2048, gemm2 K=768).
-        Unlike the group size 128 tiles, these gain from num_stages > 1."""
-        if K < 1024:
-            # Narrower than the 128 alignment: apply() repeats expert_ids.
-            block_m, block_n, num_warps, num_stages = 64, 128, 8, 4
-        elif block_size_m == self.TRITON_SMALL_GROUP_BLOCK_SIZE_M:
-            # With little padding, gemm1 is bound by the int4 load + dequant.
-            block_m, block_n, num_warps, num_stages = 64, 32, 2, 4
-        else:
-            block_m, block_n, num_warps, num_stages = 128, 64, 8, 2
-        return {
-            "BLOCK_SIZE_M": block_m,
-            "BLOCK_SIZE_N": block_n,
-            "BLOCK_SIZE_K": self._group_size,
-            "GROUP_SIZE_M": 1,
-            "num_warps": num_warps,
-            "num_stages": num_stages,
         }
 
     @staticmethod
@@ -556,15 +544,18 @@ def _process_weights_rdna_hybrid(
         unpack_quantized_values_into_int32,
     )
 
-    def _unpack(w: torch.Tensor) -> torch.Tensor:
-        if w.dtype == torch.uint8:
-            # MoeWNA16 keeps the even K element in the low nibble.
-            return torch.stack((w & 0xF, w >> 4), dim=-1).view(w.size(0), -1)
-        return unpack_quantized_values_into_int32(w, scalar_types.uint4, packed_dim=1)
-
     def _repack(w: torch.Tensor) -> torch.Tensor:
         # One expert at a time to bound the unpacked int32 temporary.
-        experts = [pack_int4_exllama_shuffle(_unpack(w[e])) for e in range(w.size(0))]
+        experts = []
+        for we in w:
+            if we.dtype == torch.uint8:
+                # MoeWNA16 keeps the even K element in the low nibble.
+                q = torch.stack((we & 0xF, we >> 4), dim=-1).view(we.size(0), -1)
+            else:
+                q = unpack_quantized_values_into_int32(
+                    we, scalar_types.uint4, packed_dim=1
+                )
+            experts.append(pack_int4_exllama_shuffle(q))
         return _pad_rows_off_cache_cliff(torch.stack(experts))
 
     def _repack_zeros(zp: torch.Tensor | None) -> torch.Tensor | None:

@@ -228,13 +228,22 @@ def test_rdna_hybrid_w4a16_moe(m, n, k, e, topk, dtype, group_size, workspace_in
     not rdna_hybrid_w4a16_moe_kernel_available(),
     reason="RDNA hybrid W4A16 MoE kernel is not available",
 )
-@pytest.mark.parametrize("group_size", [32, 64])
-def test_rdna_hybrid_w4a16_moe_small_group_large_alignment(group_size, workspace_init):
-    """Experts average a full large block: the 128-row small-group alignment,
-    with gemm2's 64-row tile below it."""
-    m, n, k, e, topk = 512, 768, 2048, 8, 2
-    assert m * topk / e >= RDNAHybridW4A16Experts.TRITON_SMALL_GROUP_BLOCK_SIZE_M_LARGE
-    _run(m, n, k, e, topk, group_size)
+@pytest.mark.parametrize("asym", [False, True])
+@pytest.mark.parametrize(
+    "m,n,k,e,topk,group_size",
+    [
+        # Experts average a full block: the large small-group alignment.
+        pytest.param(512, 768, 2048, 8, 2, 32, id="large_alignment_gs32"),
+        pytest.param(512, 768, 2048, 8, 2, 64, id="large_alignment_gs64"),
+        # K = 96 is three groups of 32, so the multi-group K tiles do not
+        # divide it and the launch falls back to one group per tile.
+        pytest.param(64, 96, 96, 8, 2, 32, id="k_tile_does_not_divide_k"),
+    ],
+)
+def test_rdna_hybrid_w4a16_moe_small_group_prefill(
+    m, n, k, e, topk, group_size, asym, workspace_init
+):
+    _run(m, n, k, e, topk, group_size, asym=asym)
 
 
 @pytest.mark.skipif(
