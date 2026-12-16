@@ -148,8 +148,8 @@ def test_moe_wna16_accepts_channelwise_gptq_activation_order():
                 group_size=128,
             ),
             True,
-            False,
-            "asymmetric",
+            True,
+            "bias",
         ),
         (
             WNA16MoEBackend.RDNA_HYBRID,
@@ -159,11 +159,33 @@ def test_moe_wna16_accepts_channelwise_gptq_activation_order():
                 strategy=QuantizationStrategy.GROUP,
                 symmetric=True,
                 dynamic=False,
-                group_size=32,
+                group_size=16,
             ),
             False,
             False,
             "group size",
+        ),
+        (
+            WNA16MoEBackend.RDNA_HYBRID,
+            AutoAWQConfig(4, 32, True, False),
+            True,
+            False,
+            "compressed-tensors and AWQ",
+        ),
+        (
+            WNA16MoEBackend.RDNA_HYBRID,
+            MoeWNA16Config(
+                linear_quant_method="gptq",
+                weight_bits=4,
+                group_size=32,
+                has_zp=False,
+                lm_head_quantized=False,
+                modules_to_not_convert=None,
+                full_config={},
+            ),
+            False,
+            False,
+            "only AWQ",
         ),
     ],
 )
@@ -185,6 +207,44 @@ def test_wna16_oracle_rejects_incompatible_quant_structures(
 
     assert reason is not None
     assert expected in reason
+
+
+@pytest.mark.parametrize(
+    "quant_config",
+    [
+        MoeWNA16Config(
+            linear_quant_method="awq",
+            weight_bits=4,
+            group_size=32,
+            has_zp=True,
+            lm_head_quantized=False,
+            modules_to_not_convert=None,
+            full_config={},
+        ),
+        QuantizationArgs(
+            num_bits=4,
+            type=QuantizationType.INT,
+            strategy=QuantizationStrategy.GROUP,
+            symmetric=False,
+            dynamic=False,
+            group_size=32,
+        ),
+    ],
+    ids=["awq", "compressed-tensors-asymmetric"],
+)
+def test_wna16_oracle_accepts_zero_points_for_rdna_hybrid(quant_config):
+    from tests.kernels.moe.utils import make_dummy_moe_config
+
+    reason = _backend_incompatibility_reason(
+        backend=WNA16MoEBackend.RDNA_HYBRID,
+        moe_config=make_dummy_moe_config(hidden_dim=2048, intermediate_size=768),
+        quant_config=quant_config,
+        may_have_zp=True,
+        may_have_bias=False,
+        allow_tile_padding=True,
+    )
+
+    assert reason is None
 
 
 def test_compressed_tensors_nfirst_weights_pass_through_for_triton():
