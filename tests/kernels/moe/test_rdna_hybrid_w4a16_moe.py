@@ -97,6 +97,7 @@ def _run(
     group_size: int,
     dtype: torch.dtype = torch.float16,
     apply_router_weight_on_input: bool = False,
+    graph_decode: bool = False,
 ):
     torch.manual_seed(1)
     w1, w1_scale, w1_ref = _make_weights(e, k, 2 * n, group_size, dtype)
@@ -109,10 +110,9 @@ def _run(
     scores = torch.randn(m, e, device="cuda", dtype=dtype)
     topk_weights, topk_ids, _ = fused_topk(hidden, scores, topk, False)
 
-    kernel = mk.FusedMoEKernel(
-        MoEPrepareAndFinalizeNoDPEPModular(),
-        _make_experts(e, topk, k, n, group_size, dtype, w1_scale, w2_scale),
-    )
+    experts = _make_experts(e, topk, k, n, group_size, dtype, w1_scale, w2_scale)
+    experts.process_weights_after_loading(torch.nn.Module())
+    kernel = mk.FusedMoEKernel(MoEPrepareAndFinalizeNoDPEPModular(), experts)
 
     with set_current_vllm_config(VllmConfig()):
         ref = torch_experts(
@@ -124,17 +124,32 @@ def _run(
             global_num_experts=e,
             apply_router_weights_on_input=apply_router_weight_on_input,
         )
-        out = kernel.apply(
-            hidden_states=hidden,
-            w1=w1,
-            w2=w2,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            activation=MoEActivation.SILU,
-            global_num_experts=e,
-            expert_map=None,
-            apply_router_weight_on_input=apply_router_weight_on_input,
-        )
+
+        def apply(hidden, topk_weights, topk_ids):
+            return kernel.apply(
+                hidden_states=hidden,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=MoEActivation.SILU,
+                global_num_experts=e,
+                expert_map=None,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+            )
+
+        if graph_decode:
+            # Capture m=2 then m=1, as vLLM does, and replay only m=1.
+            for x, w, i in [
+                (hidden.repeat(2, 1), topk_weights.repeat(2, 1), topk_ids.repeat(2, 1)),
+                (hidden, topk_weights, topk_ids),
+            ]:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    out = apply(x, w, i)
+            graph.replay()
+        else:
+            out = apply(hidden, topk_weights, topk_ids)
     atol = 2e-2 if dtype == torch.float16 else 4e-2
     torch.testing.assert_close(out, ref, atol=atol, rtol=0)
     # Outputs are small, so atol alone misses scale errors (e.g. a router
@@ -269,3 +284,13 @@ def test_fused_moe_wmma_int4_gemm_matches_triton(num_tokens, K, N, padded_rows):
     ref_f, out_f = ref[:P].float(), out[:P].float()
     rel = (out_f - ref_f).norm() / ref_f.norm()
     assert rel < 1e-2, f"relative error {rel.item():.4e}"
+
+
+@pytest.mark.skipif(
+    not rdna_hybrid_w4a16_moe_kernel_available(),
+    reason="RDNA hybrid W4A16 MoE kernel is not available",
+)
+def test_rdna_hybrid_w4a16_moe_decode_graphs(workspace_init):
+    """Decode slot ids are filled outside CUDA graph capture, so a graph
+    replayed without the one captured before it reads valid ids."""
+    _run(1, 256, 256, 16, 2, 128, graph_decode=True)
